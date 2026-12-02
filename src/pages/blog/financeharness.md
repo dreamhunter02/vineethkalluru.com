@@ -1,106 +1,85 @@
 ---
 layout: ../../layouts/Post.astro
-title: "FinanceHarness: My experiments with building a dedicated agentic retrieval harness for finance tasks"
-summary: "FinanceHarness got into RL4LLM-Agents at ICAIF. How a better room, not a bigger model, took a 4B agent from 37% to 67% on FinanceBench, and where it still falls over."
+title: "FinanceHarness: Why Fixing the Room Beat Scaling the Model on FinanceBench"
+summary: "Accepted to RL4LLM-Agents at ICAIF: how a better harness—not fine-tuning or bigger weights—took Qwen3.5-4B from 37% to 67% on FinanceBench in half the tool calls, and the surprising failure mode that remains."
 date: 2026-10-17T18:00:00Z
 image: /media/financeharness/trajectories.png
 ---
 
-Some days are just amazing. This was one of them:
+Everyone assumes that if a 4-billion-parameter model fails at multi-step financial research, the fix is obvious: buy a bigger model or spend a week fine-tuning the weights.
+
+I spent the last few months testing the opposite hypothesis—what happens if you leave the weights frozen and redesign the **room** the agent works in? On the public 150-question [FinanceBench](https://arxiv.org/abs/2311.11944) benchmark, that single change took Qwen3.5-4B from **37% to 67% accuracy** while cutting its tool calls in half and slashing token usage by 55%.
+
+That side project—built over late evenings on a stubborn hunch that small models mostly suffer from bad environments—was just accepted into the **RL4LLM-Agents workshop at the 7th International Conference on AI in Finance (ICAIF)**:
 
 ![Notification of Paper Status: Accept. Financeharness: Engineering a Finance Retrieval Harness for Search Agents Powered by Sub-10B Models, accepted at the RL4LLM-Agents workshop of the 7th International Conference on AI in Finance](/media/financeharness/acceptance.webp)
 
-Our paper, **Financeharness: Engineering a Finance Retrieval Harness for Search Agents Powered by
-Sub-10B Models**, got into the RL4LLM-Agents workshop at the 7th International Conference on AI in
-Finance. This was an independent side project I worked on. A lot of evenings, and a stubborn belief that small models deserve better tools.
+Here is how we built it, what actually moved the needle, and the humbling failure mode that showed up once retrieval stopped being the bottleneck.
 
-Here's the story, including the parts that didn't work.
+## The short version
 
-## TL;DR
+- **The bottleneck wasn't reasoning—it was amnesia.** Sub-10B models are cheap and fast to deploy, but on long, messy 10-K research tasks they lose track of what they already searched and loop until they burn out their budget.
+- **We fixed the harness, not the weights.** FinanceHarness enforces three rules: search results don't count as evidence, working memory is maintained *for* the model automatically, and final answers are rejected unless every citation maps to a real receipt.
+- **Better *and* cheaper.** On the exact same Qwen3.5-4B weights, accuracy jumped from **55 to 100 correct out of 150**, median tool calls dropped from **21 to 7**, and tokens per episode fell **55%**.
+- **It transfers cleanly.** Untouched, the same harness achieved **59%–81% accuracy** across Qwen3.5-4B, Qwen3.5-9B, and GLM 5.3 Flash.
+- **The surprise:** Once retrieval is fixed, the #1 failure mode isn't hallucination or bad math. It's agents that **find the exact page with the answer and then never submit it**.
 
-- Small open models (under 10B parameters) are great to deploy, but they're terrible at long,
-  messy research tasks like "find this number in a company's annual report".
-- Instead of fine-tuning them, we rebuilt the **environment** they work in: a harness that tracks
-  evidence, remembers where the agent has been, and refuses answers without receipts.
-- Same Qwen3.5-4B, same weights: **55 → 100 correct out of 150** FinanceBench questions, with
-  **half the tool calls**.
-- The same harness, untouched, works across model sizes: 59–81% correct for Qwen3.5-4B,
-  Qwen3.5-9B and GLM 5.3 Flash.
-- The big remaining failure isn't wrong answers. It's agents that **find the evidence and then never
-  answer**.
+## Why a "simple lookup" is six decisions in a trench coat
 
-## The problem: a lookup that isn't a lookup
+Consider a classic FinanceBench question: *"What is Activision Blizzard's three-year average of capex as a share of revenue?"*
 
-Take a question like *"What is Activision Blizzard's three-year average of capex as a share of
-revenue?"* It sounds like a lookup. It's actually six decisions in a trench coat: pick the right
-company, the right filing, the right fiscal years, the right table, read the units correctly, and do
-the arithmetic. Each step can fail on its own.
+It reads like a database lookup. In reality, it is six brittle decisions stacked on top of each other: identify the right entity, locate the right SEC filing, confirm which fiscal years are covered inside that filing, find the right financial table, normalize the units, and run the arithmetic. Drop any one of those six steps and the final number is wrong.
 
-Big models paper over this by holding a huge trajectory in context. A 4B model can't. It forgets
-what it already searched, which pages it read, and which text supports its answer. So it does what
-any of us would do with no memory: it searches again. And again.
+Frontier models brute-force their way through this by stuffing an enormous trajectory into a giant context window. A 4B model can't afford that luxury. Within a handful of turns, it forgets which queries already returned nothing, which pages it actually opened, and which figures it verified. So it behaves like anyone who loses their notes mid-task: it searches again. And again.
 
-## The idea: fix the room, not the model
+## Fix the room, not the weights
 
-I didn't touch the weights. I built Financeharness around three rules:
+Rather than fine-tuning the model, I built **FinanceHarness** around three strict environmental invariants:
 
-1. **Discovery is not evidence.** Search results are just *candidate locations*. Only actually
-   reading the source text produces a **receipt**: the exact text the agent saw, pinned to a
-   document, page and offsets.
-2. **State is managed, not requested.** The harness keeps a receipt ledger and a working memory
-   (what's been searched, what failed, which pages were read) and packs a small, bounded view of them
-   into every prompt. The model never has to call a "memory" tool.
-3. **Submissions are validated.** The final answer is only accepted if every citation points to a
-   receipt the agent really collected. No receipt, no answer.
+1. **Discovery is not evidence.** Search snippets are only *candidate locations*. The agent earns a **receipt**—exact source text pinned to a document, page number, and character offsets—only when it explicitly reads the underlying filing.
+2. **State is managed, not requested.** The harness maintains a receipt ledger and a compact working memory (past queries, failed paths, pages already inspected) and injects a bounded snapshot of both into every turn. The model never has to remember to call a "memory" tool.
+3. **No receipt, no answer.** The submission tool validates the schema and checks that every citation points to a receipt the agent actually collected during the episode. Unbacked claims are rejected on the spot.
 
 ![Financeharness architecture: the policy LLM calls discovery, inspection and submission tools through a router; the harness keeps working memory and a receipt ledger and packs a bounded view into each prompt; evaluation happens offline](/media/financeharness/architecture.png)
 
-A few choices I'm proud of for being boring:
+A few deliberately boring engineering choices paid off more than anything clever:
 
-- **No vector database, no embeddings, no pre-indexing.** The agent searches raw PDFs with BM25 and
-  grep. Adding a filing means dropping in a PDF. (Keyword search turns out to be [surprisingly
-  enough](https://arxiv.org/abs/2602.23368) for agents.)
-- **No calculator.** Arithmetic stays the model's job. Spoiler: it was rarely the problem.
-- **Six tools total:**
+- **Zero vector databases, zero embeddings, zero pre-indexing.** The agent searches raw PDFs using BM25 and grep. Adding a new filing literally means dropping a PDF into a folder. (Recent work backs this up: plain lexical search is [surprisingly competitive](https://arxiv.org/abs/2602.23368) once an agent can iterate on its own queries.)
+- **No calculator tool.** I left arithmetic to the model. As it turned out, math was almost never why episodes failed.
+- **Six narrow tools total:**
 
 | Tool | What it returns | Creates a receipt? |
 |---|---|---|
 | `bm25_search` | Ranked candidate pages | No |
 | `search_tables` | Candidate table pages | No |
-| `grep_document` | Exact matches in a document | Yes |
+| `grep_document` | Exact matches inside a filing | Yes |
 | `read` | A window of source text | Yes |
-| `read_table` | Page text around a table | Yes |
-| `finish` | Checks the answer schema and citations | No |
+| `read_table` | Page text around a financial table | Yes |
+| `finish` | Validates schema and receipt citations | No |
 
-## My favorite failure: 48 searches for a file that doesn't exist
+## The 48-search loop that gave the game away
 
-Back to Activision Blizzard. With only minimal tools (search, grep, finish), the 4B model searched
-for the FY2017 and FY2018 annual reports. The search kept returning the FY2019 report, which
-already contains all three years. The model's own reasoning, verbatim:
+Back to Activision Blizzard. Under a minimal baseline harness (search, grep, finish), Qwen3.5-4B went hunting for the FY2017 and FY2018 10-K filings. The search engine kept returning the FY2019 10-K—which already includes comparative financial statements for 2017, 2018, and 2019.
 
-> "The search is returning the 2019 10-K document. I need to find the actual 2017 and 2018 10-K
-> filings."
+The model's verbatim reasoning:
 
-Then it searched for them **48 more times**. It never opened a single page. Fifty calls, no answer,
-reward zero.
+> "The search is returning the 2019 10-K document. I need to find the actual 2017 and 2018 10-K filings."
 
-Same model, full harness: its year-filtered searches came back empty, the harness logged them as
-failed paths in working memory, and on the next turn the model changed strategy. It searched for the
-income statement and cash-flow statement, read two pages, and submitted the correct **1.9%** with
-citations. Nine calls.
+It then ran **48 more searches** for filings that didn't exist in the corpus. It never opened a single page. Fifty tool calls, no submission, reward zero.
+
+Now watch the exact same weights inside FinanceHarness: its year-filtered searches came back empty, the harness logged those dead ends into working memory, and on the very next turn the model pivoted. It searched for the income statement and cash-flow statement, read two pages of the FY2019 10-K, and submitted the correct **1.9%** with pinned citations—in **nine calls**.
 
 ![The same Qwen3.5-4B on the same question: the minimal harness searches 48 times and runs out of calls; the full harness reads two statement pages and submits the correct answer in nine calls](/media/financeharness/two-harnesses.png)
 
-Nothing about the model changed. It just finally had a memory of its own dead ends.
+Nothing in the model's weights changed. It simply stopped suffering from amnesia about its own dead ends.
 
-## Results
+## Better *and* cheaper: the FinanceBench numbers
 
-Every arm ran all 150 questions of the public FinanceBench release (600 episodes in all), with one
-LLM judge, blinded to which harness produced each answer.
+Every experimental arm ran all 150 questions of the public FinanceBench release (600 episodes total), scored by a single LLM judge blinded to which harness produced each response.
 
-**Same model, different harness (Qwen3.5-4B):**
+### Same model, different room (Qwen3.5-4B)
 
-| | Minimal harness | Full harness | Change |
+| Metric | Minimal harness | Full harness | Delta |
 |---|---|---|---|
 | Correct answers | 55 (37%) | **100 (67%)** | +45 |
 | Mean reward | 0.41 | **0.67** | +64% |
@@ -109,84 +88,64 @@ LLM judge, blinded to which harness produced each answer.
 | Hit the 50-call cap | 68 | **24** | −44 |
 | Tokens per episode | 233k | **104k** | −55% |
 
-Better *and* cheaper, which almost never happens. Question by question, the harness fixed 52
-answers and broke 7 (McNemar p < 10⁻⁸).
+In systems work, you rarely get higher accuracy *and* half the compute bill from the same change. Question by question, the full harness fixed 52 answers and broke 7 (McNemar p < 10⁻⁸).
 
-This is my favorite figure in the paper. Every row is one question, every cell one tool call. On the
-left, the minimal agent: a wall of blue searches slamming into the 50-call cap. On the right, the
-same model with the harness: a few searches, a couple of reads, done.
+This trajectory heatmap is my favorite figure from the paper. Each row is one of the 150 questions; each cell is one tool call. On the left, the minimal baseline turns into a wall of blue search calls slamming into the 50-call ceiling. On the right, the exact same 4B model runs a few targeted searches, opens two or three pages, and exits cleanly.
 
 ![Every Qwen3.5-4B trajectory on all 150 questions: with minimal tools almost half the episodes search until the 50-call cap; with the full harness most finish within 10 calls; the harness fixes 52 questions and breaks 7](/media/financeharness/trajectories.png)
 
-**Same harness, different models:**
+### Same room, different models
 
-| | Qwen3.5-4B | Qwen3.5-9B | GLM 5.3 Flash |
+Without changing a single prompt or tool parameter, the harness generalized cleanly across model families and sizes:
+
+| Metric | Qwen3.5-4B | Qwen3.5-9B | GLM 5.3 Flash |
 |---|---|---|---|
 | Correct answers | 100 (67%) | 89 (59%) | **121 (81%)** |
 | Accepted answers | 114 (76%) | 94 (63%) | **141 (94%)** |
-| Tool calls (mean) | 14.8 | 11.7 | **7.7** |
+| Mean tool calls | 14.8 | 11.7 | **7.7** |
 
-No per-model tuning. And yes, the 4B beat the 9B, which I'll get to.
+Yes, the 4B model beat the 9B model—which turned out to be the most interesting clue in the entire study.
 
-## Where it still falls over: they find it, but don't finish
+## The real surprise: they find the answer, then refuse to speak
 
-Accuracy tells you how often an agent is right, not where it goes wrong. So in a follow-up analysis
-we placed every episode at the *first* stage where it broke: finding the filing, opening it, reading
-the right page, answering, submitting. Because every read leaves a receipt, most of this needs no
-judge at all.
+Top-line accuracy tells you *how often* an agent fails, not *where* it breaks. Because every read in FinanceHarness leaves a verifiable receipt, we could classify every failed episode by its exact first failure stage—finding the filing, opening it, reading the right page, forming an answer, or calling `finish`—mostly without even needing a judge.
 
-The picture was not what I expected:
+What popped out completely flipped my intuition:
 
 ![Where each episode first fails, by model, and answer rate against accuracy-when-answering: models differ far more in how often they answer than in how accurate their answers are](/media/financeharness/failure-stages.png)
 
-- **Retrieval is basically solved.** Every main model surfaced the right filing for 97% of questions.
-- **The biggest failure is no answer at all.** For Qwen3.5-4B, 29 of its 50 misses were unanswered,
-  and in 19 of those the agent had *already read the page with the answer*.
-- **Answering, not accuracy, separates the models.** When they do answer, Qwen3.5-4B and GLM are
-  about equally accurate (83% vs 85%). GLM wins because it answers more often (95% vs 81%).
+- **Retrieval is effectively solved.** Every main model surfaced the right filing on **97%** of questions.
+- **Silence is the #1 error.** Out of Qwen3.5-4B's 50 misses, 29 were completely unanswered—and in **19 of those 29**, the agent had *already read the exact page containing the answer*.
+- **Commitment—not intelligence—separates the models.** Conditional on submitting an answer, Qwen3.5-4B and GLM 5.3 Flash were nearly tied in accuracy (**83% vs. 85%**). GLM won overall simply because it committed far more often (**95% vs. 81%**).
 
-And they fail to finish in two very different ways:
+Digging into the unanswered episodes revealed two distinct failure modes:
 
 ![Why questions go unanswered: Qwen models over-search until the 50-call cap; Qwen3.5-9B, Gemini and LFM run out of completion tokens or stop without calling finish](/media/financeharness/no-answer.png)
 
-- **Over-searching.** One agent read the correct page of American Express's 10-K on its third call,
-  then went looking for registered debt securities that don't exist (the right answer was "none").
-  45 searches later, it hit the cap. Some agents just can't take "it's not there" for an answer.
-- **Truncation.** Qwen3.5-9B tends to think until it runs out of its 1,024-token response budget.
-  In one episode it read the exact AMD table it needed, then emitted an empty message. That's most of
-  why the 9B trails the 4B.
+1. **Compulsive over-searching.** In one episode, an agent read the exact page of American Express's 10-K on call #3—where the right answer was "none" for registered debt securities—and then ran **45 more searches** trying to prove a negative. Small agents struggle to accept that "it's not there" is a valid conclusion.
+2. **Reasoning truncation.** Qwen3.5-9B frequently spent its entire 1,024-token completion budget thinking out loud. In one run, it opened the exact AMD table it needed and then emitted an empty message. That single quirk explains most of why the 9B trailed the 4B.
 
-A few other humbling things:
+A few other humbling observations from the error audit:
 
-- **Arithmetic was almost never the problem.** No calculator, and only 3 arithmetic mistakes among 64
-  wrong answers. The real errors were semantic: the wrong line item or entity (16) and misreading the
-  evidence (16).
-- **Sometimes the benchmark is wrong too.** 16 "wrong" answers involved references the judge flagged
-  as wrong or ambiguous.
-- **Tool calling can be the whole game.** LFM2.5-8B-A1B found correct answers it never submitted,
-  because it rarely called `finish`.
+- **Arithmetic was almost never the culprit.** Even without a calculator, only **3 of 64 wrong answers** were math errors. The real mistakes were semantic: pulling the wrong line item or entity (16) and misreading the evidence (16).
+- **Benchmarks have noise too.** Sixteen "wrong" answers involved reference labels that the judge flagged as erroneous or ambiguous.
+- **Tool-calling discipline can be the whole game.** LFM2.5-8B-A1B repeatedly found correct answers in its scratchpad and simply failed to invoke `finish`.
 
-The lesson for me: **invest in commitment, not more retrieval.** Tell the agent when its ledger
-already holds enough evidence, force a best-effort answer before the budget runs out, and give
-thinking its own budget.
+> **The takeaway:** Stop pouring engineering weeks into fancier retrieval when your agent already finds the right page 97% of the time. Invest in **commitment**—surface when the receipt ledger is already sufficient, force a best-effort submission before the step budget expires, and separate reasoning tokens from action tokens.
 
 ## Honest caveats
 
-- One seed per arm. The question-by-question comparison is our strongest evidence.
-- An LLM judge (Claude), not FinanceBench's human graders. Same judge for every arm, but it's still
-  not human review.
-- The minimal-vs-full comparison changes several things at once, so it measures the whole harness,
-  not any single piece. Ablations are next.
-- Benchmark questions may have leaked into pretraining. Filing QA isn't live market research.
+Every benchmark paper has blind spots; here are ours:
 
-## What's next: training inside the harness
+- **Single seed per arm.** The paired, question-by-question McNemar comparison is our strongest statistical evidence, not multi-seed variance.
+- **LLM judge, not human analysts.** We used Claude consistently across every arm for comparability, but an LLM judge is still an approximation of FinanceBench's original human graders.
+- **Bundled intervention.** Comparing minimal vs. full harnesses measures the system as a whole; per-component ablations (memory vs. receipts vs. table tools) are next.
+- **Static benchmark limits.** Public SEC filings can appear in pretraining data, and clean filing QA is still a step removed from messy, live market research.
 
-Everything so far uses frozen weights. Next, we train *inside* the harness: start from Qwen3.5-4B,
-generate source-backed questions from filings outside the test set, and optimize with GRPO. The
-failure analysis tells us what to reward: make unanswered episodes costly, and give credit for
-committing once the evidence is in hand. A reward that only pays for correct, submitted answers can
-be gamed by searching longer, and we've already watched our agents try.
+## What's next: training the agent inside the room
 
-Thanks to the RL4LLM-Agents reviewers. If you're
-building search agents on small models, I'd love to compare notes. DM me on
-[X](https://x.com/vineethkalluru).
+Everything above used completely frozen weights. The obvious next step is to train Qwen3.5-4B *inside* FinanceHarness using [GRPO](https://arxiv.org/abs/2402.03300) on freshly generated, receipt-backed questions from out-of-set filings.
+
+Our failure audit tells us exactly how to shape the reward: penalize unanswered timeouts heavily, and reward committing cleanly once the ledger holds sufficient evidence. A naive reward that only pays out for correct final answers quietly teaches models to over-search—and we have already watched them try.
+
+Huge thanks to the RL4LLM-Agents reviewers for the thoughtful feedback. If you're building search agents on sub-10B models and wrestling with the same commitment failures, I'd love to swap notes—reach out on [X](https://x.com/vineethkalluru).
